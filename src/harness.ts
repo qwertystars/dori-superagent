@@ -320,11 +320,8 @@ function failureDetail(e: unknown): string {
   return first.length > 200 ? `${first.slice(0, 200)}...` : first;
 }
 
-/** One proactive pass: flush inboxes of panes that became idle, nudge silent lanes, escalate, detect lost panes. */
-export async function dutyTick(d: Deps): Promise<DutyEvent[]> {
-  // Kill switch: a stopped duty loop delivers, nudges and escalates nothing. Queued messages wait for the resume.
-  const stop = d.store.stop("duty");
-  if (stop) return [{ action: "stopped", detail: stop.reason }];
+/** Delivers every pane's queued messages whose agent can read now; one pane's failure never stops the others. */
+export async function flushQueued(d: Deps): Promise<DutyEvent[]> {
   const events: DutyEvent[] = [];
   for (const paneId of d.store.inboxPanes()) {
     try {
@@ -343,6 +340,15 @@ export async function dutyTick(d: Deps): Promise<DutyEvent[]> {
       else events.push({ pane: paneId, action: "flush-failed", detail: failureDetail(e) });
     }
   }
+  return events;
+}
+
+/** One proactive pass: flush inboxes of panes that became idle, nudge silent lanes, escalate, detect lost panes. */
+export async function dutyTick(d: Deps): Promise<DutyEvent[]> {
+  // Kill switch: a stopped duty loop delivers, nudges and escalates nothing. Queued messages wait for the resume.
+  const stop = d.store.stop("duty");
+  if (stop) return [{ action: "stopped", detail: stop.reason }];
+  const events = await flushQueued(d);
   for (const lane of d.store.lanes()) {
     if (lane.status !== "working" && lane.status !== "waiting") continue;
     try {
@@ -390,6 +396,48 @@ export async function dutyTick(d: Deps): Promise<DutyEvent[]> {
     lost: count((a) => a === "lost"),
   });
   return events;
+}
+
+/** How often the duty loop rechecks panes with queued messages between full passes. */
+export const FLUSH_POLL_MS = 3_000;
+/** A heartbeat older than this means no duty loop is running (the loop beats every FLUSH_POLL_MS). */
+export const DUTY_STALE_MS = 2 * 60_000;
+
+/**
+ * The duty loop: a full dutyTick every `interval`, and between ticks a recheck every FLUSH_POLL_MS of only the panes
+ * with queued messages, so a pane that goes idle gets them within seconds, not on the next tick or the next send.
+ * It rechecks rather than waits on herdr's idle event: herdr reports an omo with live monitors as `working` between
+ * turns (#62), and only the screen check in flushInbox sees that it is idle. Every pass writes the heartbeat.
+ */
+export async function dutyLoop(
+  d: Deps,
+  o: { interval: number; log: (e: DutyEvent) => void; sleep?: (ms: number) => Promise<unknown>; signal?: AbortSignal },
+): Promise<void> {
+  const sleep = o.sleep ?? Bun.sleep;
+  const poll = Math.min(FLUSH_POLL_MS, o.interval);
+  while (!o.signal?.aborted) {
+    d.store.dutyBeat(d.now(), process.pid);
+    for (const e of await dutyTick(d)) o.log(e);
+    for (let waited = 0; waited < o.interval && !o.signal?.aborted; waited += poll) {
+      await sleep(poll);
+      if (o.signal?.aborted) break;
+      d.store.dutyBeat(d.now(), process.pid);
+      if (d.store.stop("duty") || d.store.inboxPanes().length === 0) continue;
+      // Only deliveries are printed here; held and failed inboxes are reported once per full tick, not every poll.
+      const flushed = (await flushQueued(d)).filter((e) => e.action === "flushed");
+      for (const e of flushed) o.log(e);
+      if (flushed.length > 0) d.usage.duty({ ticks: 0, flushed: flushed.length, nudges: 0, escalations: 0, lost: 0 });
+    }
+  }
+}
+
+/** Whether a duty loop is beating. `dori duty status` used to check only the stop file and said "running" with no loop. */
+export function dutyLoopState(d: Deps): { alive: boolean; detail: string } {
+  const beat = d.store.dutyHeartbeat();
+  if (!beat) return { alive: false, detail: "no duty loop heartbeat" };
+  const age = Math.round((d.now() - beat.at) / 1000);
+  if (d.now() - beat.at > DUTY_STALE_MS) return { alive: false, detail: `last heartbeat ${Math.round(age / 60)}m ago (pid ${beat.pid})` };
+  return { alive: true, detail: `pid ${beat.pid}, heartbeat ${age}s ago` };
 }
 
 // ---------- review + merge gate ----------

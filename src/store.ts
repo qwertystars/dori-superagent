@@ -215,6 +215,15 @@ export class Store {
     rmSync(join(this.root, of, "stop"), { force: true });
   }
 
+  /** Written by a running duty loop on every pass; a missing or old one means no loop is flushing inboxes. */
+  dutyHeartbeat(): { at: number; pid: number } | undefined {
+    return this.readJson(join(this.root, "duty", "heartbeat"));
+  }
+
+  dutyBeat(at: number, pid: number): void {
+    this.writeJson(join(this.root, "duty", "heartbeat"), { at, pid });
+  }
+
   lastRun(): LoopRun | undefined {
     return this.readJson(this.loopPath("last-run.json"));
   }

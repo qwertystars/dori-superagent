@@ -2,7 +2,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
-  defaultDeps, done, dutyTick, mergeGate, ready, Refusal, report, review, send, sendToShell, startLane, ROLES, type Deps, type SendResult,
+  defaultDeps, done, dutyLoop, dutyLoopState, dutyTick, mergeGate, ready, Refusal, report, review, send, sendToShell, startLane, ROLES, type Deps, type DutyEvent, type SendResult,
 } from "./harness.ts";
 import { shq } from "./herdr.ts";
 import { backlogAdd, backlogDecide, backlogDrop, backlogImport, loopTick, msUntilNext, summary, HOUR, IMPORT_LIMIT } from "./loop.ts";
@@ -70,12 +70,17 @@ async function textOf(a: Args): Promise<string> {
 }
 
 /** Prints the line for a delivery that did not land now and returns the exit code: HELD 3, everything else 0. */
-function deliveryOutcome(result: SendResult | undefined, target: string): number {
+function deliveryOutcome(d: Deps, result: SendResult | undefined, target: string): number {
   if (result === "HELD") {
     console.log(`HELD ${target}: delivery may or may not have reached the pane; do not resend`);
     return 3;
   }
-  if (result === "QUEUED") console.log(`QUEUED ${target}`);
+  if (result === "QUEUED") {
+    console.log(`QUEUED ${target}`);
+    // Without a duty loop a queued message waits for the next send to the same pane, however long the pane is idle.
+    const loop = dutyLoopState(d);
+    if (!loop.alive) console.error(`dori: duty loop not running: ${loop.detail}; queued messages wait for the next send. Start it: ${d.doriCmd} duty --interval 60`);
+  }
   return 0;
 }
 
@@ -141,19 +146,19 @@ export async function main(argv: readonly string[], d: Deps = defaultDeps()): Pr
       if (st && st !== "working" && st !== "waiting") throw new Refusal("--status must be working or waiting");
       const sent = await report(d, need(x, "lane key"), await textOf(a), st as "working" | "waiting" | undefined);
       console.log(`REPORTED ${x}`);
-      return deliveryOutcome(sent, "lead");
+      return deliveryOutcome(d, sent, "lead");
     }
     case "ready": {
       const sent = await ready(d, need(x, "lane key"), await textOf(a), a.flags.get("evidence") ?? []);
       console.log(`READY ${x}`);
-      return deliveryOutcome(sent, "lead");
+      return deliveryOutcome(d, sent, "lead");
     }
     case "send": {
       const target = need(x, "target");
       const deliver = one(a, "to-shell") === "true" ? sendToShell : send;
       const sent = await deliver(d, target, await textOf(a), one(a, "from") ?? process.env["DORI_LANE"] ?? "cli");
       if (sent === "DELIVERED") console.log(`DELIVERED ${target}`);
-      return deliveryOutcome(sent, target);
+      return deliveryOutcome(d, sent, target);
     }
     case "duty": {
       if (x === "stop") {
@@ -168,16 +173,15 @@ export async function main(argv: readonly string[], d: Deps = defaultDeps()): Pr
       }
       if (x === "status") {
         const stop = d.store.stop("duty");
-        console.log(stop ? `stopped: ${stop.reason}` : "running (no stop file)");
+        const loop = dutyLoopState(d);
+        console.log(stop ? `stopped: ${stop.reason}` : loop.alive ? `running (${loop.detail})` : `not running: ${loop.detail}`);
         return 0;
       }
       if (x !== undefined) throw new Refusal(`unknown duty command ${x}\n\n${USAGE}`);
       const interval = Number(one(a, "interval") ?? "60") * 1000;
-      do {
-        for (const e of await dutyTick(d)) console.log(`DUTY ${[e.lane ?? e.pane, e.action].filter(Boolean).join(" ")}${e.detail ? `: ${e.detail}` : ""}`);
-        if (one(a, "once")) break;
-        await Bun.sleep(interval);
-      } while (true);
+      const log = (e: DutyEvent) => console.log(`DUTY ${[e.lane ?? e.pane, e.action].filter(Boolean).join(" ")}${e.detail ? `: ${e.detail}` : ""}`);
+      if (one(a, "once")) for (const e of await dutyTick(d)) log(e);
+      else await dutyLoop(d, { interval, log });
       return 0;
     }
     case "loop": {

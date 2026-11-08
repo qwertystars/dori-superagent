@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { main } from "../src/cli.ts";
-import { done, dutyTick, mergeGate, ready, Refusal, report, review, send, startLane } from "../src/harness.ts";
+import { done, dutyLoop, dutyTick, DUTY_STALE_MS, mergeGate, ready, Refusal, report, review, send, startLane } from "../src/harness.ts";
 import { World } from "./fake.ts";
 
 function setup() {
@@ -153,8 +153,9 @@ describe("duty loop", () => {
     const events = await dutyTick(d);
     expect(events).toContainEqual({ pane: "w1:p9", action: "delivery-ambiguous", detail: expect.stringContaining("herdr exploded") });
     expect(events).toContainEqual({ pane: "w1:p1", action: "flushed" });
-    expect(lead.received).toHaveLength(1);
-    expect(lead.received[0]).toContain("to lead");
+    // The lead also gets the #89 ambiguity notice: batched with "to lead" or after it, depending on inbox order.
+    expect(lead.received.join("\n")).toContain("to lead");
+    expect(lead.received.join("\n")).toContain("[DELIVERY-AMBIGUOUS w1:p9]");
     expect(broken.received).toEqual([]);
   });
 
@@ -199,6 +200,55 @@ describe("duty loop", () => {
     d.store.enqueue("w1:p9", { at: w.clock, from: "cli", text: "SECRET queued message" });
     const events = await dutyTick(d);
     expect(events).toEqual([{ pane: "w1:p9", action: "delivery-ambiguous", detail: "herdr exploded" }]);
+  });
+
+  test("the duty loop delivers a held message within one short poll of the pane going idle, without a new send", async () => {
+    const { w, d, lead } = setup();
+    lead.status = "working";
+    expect(await send(d, "lead", "held note", "cli")).toBe("QUEUED");
+    const stop = new AbortController();
+    let slept = 0;
+    const sleep = async (ms: number) => {
+      if (lead.received.length > 0 || slept >= 120_000) return stop.abort();
+      slept += ms;
+      w.clock += ms;
+      lead.status = "idle";
+    };
+    const lines: string[] = [];
+    await dutyLoop(d, { interval: 60_000, sleep, signal: stop.signal, log: (e) => void lines.push(`${e.pane} ${e.action}`) });
+    expect(lead.received).toEqual(["held note"]);
+    expect(slept).toBeLessThanOrEqual(5_000);
+    expect(lines).toEqual(["w1:p1 flushed"]);
+    expect(d.store.dutyHeartbeat()?.at).toBe(w.clock);
+  });
+
+  test("duty status and a QUEUED send report a dead duty loop; a fresh heartbeat clears both", async () => {
+    const { w, d, lead } = setup();
+    lead.status = "working";
+    const run = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const { log, error } = console;
+      console.log = (...a: unknown[]) => void out.push(a.join(" "));
+      console.error = (...a: unknown[]) => void err.push(a.join(" "));
+      try {
+        expect(await main(argv, d)).toBe(0);
+      } finally {
+        console.log = log;
+        console.error = error;
+      }
+      return { out, err };
+    };
+    expect((await run(["duty", "status"])).out).toEqual(["not running: no duty loop heartbeat"]);
+    const queued = await run(["send", "lead", "--text", "held note"]);
+    expect(queued.out).toEqual(["QUEUED lead"]);
+    expect(queued.err.join("\n")).toContain("duty loop not running: no duty loop heartbeat");
+    expect(queued.err.join("\n")).toContain("dori duty --interval 60");
+    d.store.dutyBeat(w.clock - 10_000, 4242);
+    expect((await run(["duty", "status"])).out).toEqual(["running (pid 4242, heartbeat 10s ago)"]);
+    expect((await run(["send", "lead", "--text", "second"])).err).toEqual([]);
+    w.clock += DUTY_STALE_MS;
+    expect((await run(["duty", "status"])).out[0]).toStartWith("not running: last heartbeat ");
   });
 
   test("the duty loop prints a delivery-ambiguous line with the reason", async () => {
