@@ -150,6 +150,8 @@ Merge needs a CLEAR receipt at the exact head and green checks. `dori merge` rea
 
 `dori up` also starts `dori loop` in a fourth pane. Once an hour it checks the harness against reality and starts the next piece of work that needs nobody's decision, so the lead does not have to remember what comes next. The full design is in [`docs/hourly-loop.md`](docs/hourly-loop.md).
 
+herdr restores the agent panes after a reboot, but not the duty and hourly loops, which run in plain shells. To keep both loops running across reboots, run them as systemd user units that start at login next to `herdr.service`. Copy [`examples/systemd/`](examples/systemd/) to `~/.config/systemd/user/` (adjust the bun and checkout paths), then `systemctl --user daemon-reload && systemctl --user enable --now dori-duty.service dori-loop.service`. A crashed loop restarts after 30 seconds. `dori duty` refuses to start while another duty loop is beating, so a `dori up` pane and the unit never flush the same inboxes twice. Outside herdr, lanes open in the lead's workspace.
+
 Work waits in a backlog under `~/.dori/backlog/`, one brief per item. The lead adds items, or you import open GitHub issues that carry a label:
 
 ```sh

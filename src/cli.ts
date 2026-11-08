@@ -2,10 +2,10 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
-  defaultDeps, done, dutyLoop, dutyLoopState, dutyTick, mergeGate, ready, Refusal, report, review, send, sendToShell, startLane, ROLES, type Deps, type DutyEvent, type SendResult,
+  defaultDeps, done, dutyLoop, dutyLoopRival, dutyLoopState, dutyTick, mergeGate, ready, Refusal, report, review, send, sendToShell, startLane, ROLES, type Deps, type DutyEvent, type SendResult,
 } from "./harness.ts";
 import { shq } from "./herdr.ts";
-import { backlogAdd, backlogDecide, backlogDrop, backlogImport, loopTick, msUntilNext, summary, HOUR, IMPORT_LIMIT } from "./loop.ts";
+import { alive, backlogAdd, backlogDecide, backlogDrop, backlogImport, loopTick, msUntilNext, summary, HOUR, IMPORT_LIMIT } from "./loop.ts";
 import type { Role } from "./store.ts";
 
 const USAGE = `dori - a proactive multi-session harness on herdr + omo
@@ -181,7 +181,12 @@ export async function main(argv: readonly string[], d: Deps = defaultDeps()): Pr
       const interval = Number(one(a, "interval") ?? "60") * 1000;
       const log = (e: DutyEvent) => console.log(`DUTY ${[e.lane ?? e.pane, e.action].filter(Boolean).join(" ")}${e.detail ? `: ${e.detail}` : ""}`);
       if (one(a, "once")) for (const e of await dutyTick(d)) log(e);
-      else await dutyLoop(d, { interval, log });
+      else {
+        // Exits non-zero so a systemd unit (Restart=always) retries and takes over once the other loop is gone.
+        const rival = dutyLoopRival(d, alive);
+        if (rival !== undefined) throw new Refusal(`duty loop already running (pid ${rival}); not starting a second one`);
+        await dutyLoop(d, { interval, log });
+      }
       return 0;
     }
     case "loop": {

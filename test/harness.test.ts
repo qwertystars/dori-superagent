@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { main } from "../src/cli.ts";
-import { done, dutyLoop, dutyTick, DUTY_STALE_MS, mergeGate, ready, Refusal, report, review, send, startLane } from "../src/harness.ts";
+import { done, dutyLoop, dutyLoopRival, dutyTick, DUTY_STALE_MS, mergeGate, ready, Refusal, report, review, send, startLane } from "../src/harness.ts";
 import { World } from "./fake.ts";
 
 function setup() {
@@ -36,6 +36,23 @@ describe("lanes", () => {
     expect(w.calls).toEqual([]);
     expect(lead.received).toEqual([]);
     expect(d.store.roles().lead).toBe("w1:p1");
+  });
+
+  test("start outside a herdr pane opens the lane in the lead's workspace, not a new one", async () => {
+    // Given no workspace flag and no HERDR_WORKSPACE_ID, as for an hourly loop run by systemd.
+    const { w, d, brief } = setup();
+    const saved = process.env["HERDR_WORKSPACE_ID"];
+    delete process.env["HERDR_WORKSPACE_ID"];
+    try {
+      await startLane(d, "fix-login", brief);
+    } finally {
+      if (saved !== undefined) process.env["HERDR_WORKSPACE_ID"] = saved;
+    }
+    // Then the tab is created in the lead pane's workspace (w1:p1 -> w1).
+    const creates = w.calls.filter((c) => c.argv[1] === "create").map((c) => c.argv);
+    expect(creates.map((a) => a[0])).toEqual(["tab"]);
+    expect(creates[0]).toContain("--workspace");
+    expect(creates[0]![creates[0]!.indexOf("--workspace") + 1]).toBe("w1");
   });
 
   test("ready requires evidence, then reaches the lead; done closes only a ready lane", async () => {
@@ -249,6 +266,27 @@ describe("duty loop", () => {
     expect((await run(["send", "lead", "--text", "second"])).err).toEqual([]);
     w.clock += DUTY_STALE_MS;
     expect((await run(["duty", "status"])).out[0]).toStartWith("not running: last heartbeat ");
+  });
+
+  test("a second duty loop refuses to start while another live one is beating, and takes over once it is gone", async () => {
+    const { w, d } = setup();
+    const live = new Set([4242]);
+    const isAlive = (pid: number) => live.has(pid);
+    expect(dutyLoopRival(d, isAlive)).toBeUndefined();
+    d.store.dutyBeat(w.clock, 4242);
+    expect(dutyLoopRival(d, isAlive)).toBe(4242);
+    // The CLI refuses (non-zero, so systemd retries) against a real live process.
+    d.store.dutyBeat(w.clock, process.ppid);
+    await expect(main(["duty", "--interval", "60"], d)).rejects.toThrow(`duty loop already running (pid ${process.ppid})`);
+    // A dead holder, a stale heartbeat, or our own pid is no rival.
+    d.store.dutyBeat(w.clock, 4242);
+    live.clear();
+    expect(dutyLoopRival(d, isAlive)).toBeUndefined();
+    live.add(4242);
+    w.clock += DUTY_STALE_MS + 1;
+    expect(dutyLoopRival(d, isAlive)).toBeUndefined();
+    d.store.dutyBeat(w.clock, process.pid);
+    expect(dutyLoopRival(d, () => true)).toBeUndefined();
   });
 
   test("the duty loop prints a delivery-ambiguous line with the reason", async () => {

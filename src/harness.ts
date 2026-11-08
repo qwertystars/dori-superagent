@@ -238,7 +238,8 @@ export async function startLane(
   const footer = prompt("lane-footer.md", { key, dori: d.doriCmd });
   await Bun.write(briefPath, `${readFileSync(briefFile, "utf8").trimEnd()}\n\n${footer}`);
 
-  const workspace = opts.workspace ?? process.env["HERDR_WORKSPACE_ID"];
+  // Outside a herdr pane (a systemd-run hourly loop) lanes go to the lead's workspace, not a new one per lane.
+  const workspace = opts.workspace ?? process.env["HERDR_WORKSPACE_ID"] ?? d.store.roles().lead?.match(/^([^:]+):/)?.[1];
   const env = { DORI_LANE: key, DORI_HOME: d.store.root };
   const pane = workspace
     ? await d.herdr.createTab(key, cwd, workspace, env)
@@ -438,6 +439,12 @@ export function dutyLoopState(d: Deps): { alive: boolean; detail: string } {
   const age = Math.round((d.now() - beat.at) / 1000);
   if (d.now() - beat.at > DUTY_STALE_MS) return { alive: false, detail: `last heartbeat ${Math.round(age / 60)}m ago (pid ${beat.pid})` };
   return { alive: true, detail: `pid ${beat.pid}, heartbeat ${age}s ago` };
+}
+
+/** The pid of another live duty loop that is beating now, if any. Two loops would flush the same inboxes. */
+export function dutyLoopRival(d: Deps, isAlive: (pid: number) => boolean): number | undefined {
+  const beat = d.store.dutyHeartbeat();
+  return beat && beat.pid !== process.pid && dutyLoopState(d).alive && isAlive(beat.pid) ? beat.pid : undefined;
 }
 
 // ---------- review + merge gate ----------

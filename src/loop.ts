@@ -130,7 +130,7 @@ export async function backlogImport(d: Deps, repo: string, label = "dori", cwd?:
 
 type LockBody = { pid: number; at: number; nonce: string };
 
-function alive(pid: number): boolean {
+export function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

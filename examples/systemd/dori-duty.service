@@ -1,0 +1,19 @@
+# Installed by copying to ~/.config/systemd/user/ and running:
+#   systemctl --user daemon-reload && systemctl --user enable --now dori-duty.service
+# Starts at login with herdr.service (WantedBy=default.target), like the herdr and omo-bot units.
+[Unit]
+Description=dori duty loop (inbox flushes, nudges, lost-lane checks)
+After=herdr.service
+Wants=herdr.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/share/mise/installs/bun/latest/bin/bun %h/projects/dori-superagent/src/cli.ts duty --interval 60
+Environment=DORI_HOME=%h/.dori
+Environment=PATH=%h/.local/share/mise/installs/bun/latest/bin:%h/.local/share/mise/shims:%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
