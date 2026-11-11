@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { cpus, freemem, homedir, loadavg, totalmem } from "node:os";
 import { join, resolve } from "node:path";
-import { DeliveryUncertain, Herdr, HerdrError, omoScreenIdle, shq, spawnExec, type AgentStatus, type Exec } from "./herdr.ts";
+import { DeliveryUncertain, Herdr, HerdrError, omoScreenIdle, omoScreenSteerable, shq, spawnExec, type AgentStatus, type Exec } from "./herdr.ts";
 import { KEY_RE, reservedKey, Store, type DeliveryAttempt, type HostLoad, type Lane, type QueuedMessage, type Role } from "./store.ts";
 import { Telemetry, type MergeOutcome, type Usage } from "./telemetry.ts";
 
@@ -23,6 +23,8 @@ export type Deps = {
   readonly doriCmd: string;
   readonly host: () => HostLoad;
   readonly usage: Usage;
+  /** DORI_STEER_LEAD (default on, `0` turns it off): a message for the lead is typed during its turn as a steer. */
+  readonly steerLead?: boolean;
 };
 
 export const defaultDeps = (): Deps => {
@@ -38,6 +40,7 @@ export const defaultDeps = (): Deps => {
     doriCmd: process.env["DORI_CMD"] ?? `DORI_HOME=${shq(store.root)} bun ${shq(CLI)}`,
     host: () => ({ load1: loadavg()[0] ?? 0, cores: cpus().length, memFreePct: memFreePct() }),
     usage: new Telemetry(store.root),
+    steerLead: process.env["DORI_STEER_LEAD"] !== "0",
   };
 };
 
@@ -101,7 +104,8 @@ const READY_TO_READ: readonly AgentStatus[] = ["idle", "done"];
 export type SendResult = "DELIVERED" | "QUEUED" | "HELD";
 
 /**
- * Delivers now when the pane can read; otherwise queues it for the duty loop (busy agents are never interrupted).
+ * Delivers now when the pane can read; otherwise queues it for the duty loop (busy agents are never interrupted;
+ * a working lead reads its messages as steers, see workingPaneReads).
  * The command-line path: an uncertain delivery is a result, never an error (see settled).
  */
 export async function send(d: Deps, target: string, text: string, from: string): Promise<SendResult> {
@@ -154,7 +158,7 @@ export async function flushInbox(d: Deps, paneId: string): Promise<"delivered" |
   if (queued.length === 0) return "held";
   let status = await d.herdr.status(paneId);
   if (status === "gone") throw new Refusal(`pane ${paneId} is gone; ${all.length} message(s) kept in its inbox`);
-  if (status === "working" && (await screenShowsIdle(d, paneId))) status = "idle";
+  if (status === "working" && (await workingPaneReads(d, paneId))) status = "idle";
   if (status === "shell") return "no-agent";
   if (!READY_TO_READ.includes(status)) return "queued";
   const typed = queued.filter((m) => m.attempt?.state === "typed");
@@ -215,15 +219,21 @@ async function recordUncertain(d: Deps, paneId: string, batch: readonly QueuedMe
 }
 
 /**
- * herdr reports an omo with live monitors as `working` between turns (#62). Believe the screen only when it
- * positively shows the idle input; a failed read is doubt, so the message stays queued for the next duty pass.
+ * Whether a pane herdr calls `working` can read a message now. herdr reports an omo with live monitors as `working`
+ * between turns (#62): believe the screen only when it positively shows the idle input. The lead also reads during a
+ * turn unless DORI_STEER_LEAD=0: omo takes text plus Enter mid-turn as a steering message delivered at the turn's next
+ * tool boundary, so a person correcting the lead is not held until the turn ends. Lanes keep waiting for idle.
+ * A failed read is doubt, so the message stays queued for the next duty pass.
  */
-async function screenShowsIdle(d: Deps, paneId: string): Promise<boolean> {
+async function workingPaneReads(d: Deps, paneId: string): Promise<boolean> {
+  let screen: string;
   try {
-    return omoScreenIdle(await d.herdr.read(paneId, 30));
+    screen = await d.herdr.read(paneId, 30);
   } catch {
     return false;
   }
+  if (omoScreenIdle(screen)) return true;
+  return d.steerLead !== false && d.store.roles().lead === paneId && omoScreenSteerable(screen);
 }
 
 /** The lead delivery's result, or undefined when no lead is registered. Throws DeliveryUncertain like sendOrThrow. */

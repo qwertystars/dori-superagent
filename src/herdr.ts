@@ -51,12 +51,33 @@ const FOOTER_MAX_LINES = 3;
  */
 export function omoScreenIdle(screen: string): boolean {
   if (screen.includes("esc to interrupt")) return false;
+  const box = emptyInputBox(screen);
+  return box !== undefined && INPUT_RULE.test(box.top);
+}
+
+/** The top rule of a running turn's input box: `── • Running eval (5s • esc to interrupt) ───`. */
+const TURN_RULE = /^─+ .*esc to interrupt.*─+$/;
+/** An async question is shown: the first key typed binds to it as a reply, and a digit picks an option. */
+const QUESTION_PENDING = /Question pending \(|questions pending|just type your reply/;
+
+/**
+ * True only when an omo screen positively shows a running turn with an empty input at the bottom: the box's top rule
+ * carries `esc to interrupt`, the `❯` line is empty, and no question is pending. Text plus Enter there is a steering
+ * message that omo delivers at the turn's next tool boundary; nothing is interrupted. Anything else is false.
+ */
+export function omoScreenSteerable(screen: string): boolean {
+  if (QUESTION_PENDING.test(screen)) return false;
+  const box = emptyInputBox(screen);
+  return box !== undefined && TURN_RULE.test(box.top);
+}
+
+/** The rule above an empty `❯` line that is the bottom of the screen: a bare rule below it, then at most the footer. */
+function emptyInputBox(screen: string): { top: string } | undefined {
   const lines = screen.split("\n").map((l) => l.trimEnd());
   while (lines.length > 0 && lines.at(-1) === "") lines.pop();
   const input = lines.lastIndexOf("❯");
-  if (input < 1 || input + 1 >= lines.length) return false;
-  if (!INPUT_RULE.test(lines[input - 1]!) || !INPUT_RULE.test(lines[input + 1]!)) return false;
-  return lines.length - 1 - (input + 1) <= FOOTER_MAX_LINES;
+  if (input < 1 || input + 1 >= lines.length || !INPUT_RULE.test(lines[input + 1]!)) return undefined;
+  return lines.length - 1 - (input + 1) <= FOOTER_MAX_LINES ? { top: lines[input - 1]! } : undefined;
 }
 
 const SHELLS: ReadonlySet<string> = new Set([
