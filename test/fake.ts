@@ -99,6 +99,7 @@ export class World {
       exec: this.exec,
       now: () => this.clock,
       agentCmd: "omo",
+      leadCmd: "omo",
       doriCmd: "dori",
       host: () => this.host,
       usage: this.recorder,

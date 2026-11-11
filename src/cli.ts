@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import {
-  defaultDeps, done, dutyLoop, dutyLoopRival, dutyLoopState, dutyTick, mergeGate, ready, Refusal, report, review, send, sendToShell, startLane, ROLES, type Deps, type DutyEvent, type SendResult,
+  defaultDeps, done, dutyLoop, dutyLoopRival, dutyLoopState, dutyTick, ensureLead, leadCommand, mergeGate, ready, Refusal, renderPrompt, report, review, send, sendToShell, startLane, ROLES,
+  type Deps, type DutyEvent, type SendResult,
 } from "./harness.ts";
 import { shq } from "./herdr.ts";
 import { alive, backlogAdd, backlogDecide, backlogDrop, backlogImport, loopTick, msUntilNext, summary, HOUR, IMPORT_LIMIT } from "./loop.ts";
@@ -12,6 +12,7 @@ const USAGE = `dori - a proactive multi-session harness on herdr + omo
 
   dori up [--cwd DIR]                         open lead, duty, duty loop and hourly loop panes
   dori role <lead|duty> [PANE]                register a pane as lead or duty (default: this pane)
+  dori lead [--dry-run] [--cwd DIR]           start the lead if its pane has no agent (the duty loop does this every tick)
   dori start <key> --brief FILE [--cwd DIR]   open a lane: new tab, omo session, brief + lane rules
   dori report <key> --text T [--status working|waiting]
   dori ready <key> --text T --evidence LINK [--evidence LINK ...]
@@ -34,7 +35,7 @@ const USAGE = `dori - a proactive multi-session harness on herdr + omo
 send, report and ready exit 3 and print HELD <target> when the delivery may or may not have reached the pane:
 it is held and never resent, so do not send it again. QUEUED (exit 0) means it waits in the pane's inbox.`;
 
-const COMMANDS = new Set(["up", "role", "start", "report", "ready", "send", "duty", "review", "merge", "done", "status", "loop", "backlog"]);
+const COMMANDS = new Set(["up", "role", "lead", "start", "report", "ready", "send", "duty", "review", "merge", "done", "status", "loop", "backlog"]);
 
 type Args = { pos: string[]; flags: Map<string, string[]> };
 
@@ -84,19 +85,10 @@ function deliveryOutcome(d: Deps, result: SendResult | undefined, target: string
   return 0;
 }
 
-function renderPrompt(d: Deps, name: string): string {
-  const dir = join(d.store.root, "prompts");
-  mkdirSync(dir, { recursive: true });
-  const src = readFileSync(join(import.meta.dir, "..", "prompts", name), "utf8").replaceAll("{{dori}}", d.doriCmd);
-  const out = join(dir, name);
-  writeFileSync(out, src);
-  return out;
-}
-
 async function up(d: Deps, cwd: string): Promise<void> {
   const env = { DORI_HOME: d.store.root };
   const lead = await d.herdr.createWorkspace("dori", cwd);
-  await d.herdr.run(lead.paneId, `${d.agentCmd} --append-system-prompt ${shq(renderPrompt(d, "lead.md"))}`);
+  await d.herdr.run(lead.paneId, leadCommand(d));
   d.store.setRole("lead", lead.paneId);
   const duty = await d.herdr.createTab("duty", cwd, lead.workspaceId, env);
   await d.herdr.run(duty.paneId, `${d.agentCmd} --append-system-prompt ${shq(renderPrompt(d, "duty.md"))}`);
@@ -132,6 +124,11 @@ export async function main(argv: readonly string[], d: Deps = defaultDeps()): Pr
       const pane = need(a.pos[2] ?? process.env["HERDR_PANE_ID"], "pane id (not inside herdr?)");
       d.store.setRole(role, pane);
       console.log(`ROLE ${role}=${pane}`);
+      return 0;
+    }
+    case "lead": {
+      const r = await ensureLead(d, { dryRun: one(a, "dry-run") === "true", cwd: one(a, "cwd") && resolve(one(a, "cwd")!) });
+      console.log(`LEAD ${r.action}${r.pane ? ` ${r.pane}` : ""}: ${r.detail}`);
       return 0;
     }
     case "start": {

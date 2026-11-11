@@ -224,6 +224,15 @@ export class Store {
     this.writeJson(join(this.root, "duty", "heartbeat"), { at, pid });
   }
 
+  /** The last time the duty loop launched the lead, so a lead that dies on launch is not relaunched every tick. */
+  leadStart(): { at: number; pane: string } | undefined {
+    return this.readJson(join(this.root, "duty", "lead-start"));
+  }
+
+  leadStarted(at: number, pane: string): void {
+    this.writeJson(join(this.root, "duty", "lead-start"), { at, pane });
+  }
+
   lastRun(): LoopRun | undefined {
     return this.readJson(this.loopPath("last-run.json"));
   }

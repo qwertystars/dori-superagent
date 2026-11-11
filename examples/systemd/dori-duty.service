@@ -10,6 +10,8 @@ StartLimitIntervalSec=0
 [Service]
 ExecStart=%h/.local/share/mise/installs/bun/latest/bin/bun %h/projects/dori-superagent/src/cli.ts duty --interval 60
 Environment=DORI_HOME=%h/.dori
+# Each tick restarts the lead after a reboot; set this when the lead runs another agent than DORI_AGENT_CMD.
+#Environment=DORI_LEAD_CMD=%h/.bun/bin/omo
 Environment=PATH=%h/.local/share/mise/installs/bun/latest/bin:%h/.local/share/mise/shims:%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 WorkingDirectory=%h
 Restart=on-failure

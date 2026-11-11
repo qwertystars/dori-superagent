@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { main } from "../src/cli.ts";
-import { done, dutyLoop, dutyLoopRival, dutyTick, DUTY_STALE_MS, mergeGate, ready, Refusal, report, review, send, startLane } from "../src/harness.ts";
+import { done, dutyLoop, dutyLoopRival, dutyTick, DUTY_STALE_MS, ensureLead, LEAD_RESTART_MS, mergeGate, ready, Refusal, report, review, send, startLane } from "../src/harness.ts";
 import { World } from "./fake.ts";
 
 function setup() {
@@ -350,6 +350,103 @@ describe("duty loop", () => {
     w.panes.delete(lane.paneId);
     expect(await dutyTick(d)).toContainEqual({ lane: "busy", action: "lost" });
     expect(lead.received.at(-1)).toContain("[LOST busy]");
+  });
+});
+
+describe("lead autostart after a reboot", () => {
+  const runs = (w: World) => w.calls.filter((c) => c.cmd === "herdr" && c.argv[0] === "pane" && c.argv[1] === "run");
+
+  test("a lead pane with a live agent is left alone in every state, and nothing new is opened", async () => {
+    const { w, d, lead } = setup();
+    for (const st of ["idle", "working", "blocked", "done", "unknown"] as const) {
+      lead.status = st;
+      expect(await ensureLead(d)).toEqual({ action: "alive", pane: "w1:p1", detail: `agent ${st}` });
+      expect(await dutyTick(d)).toEqual([]);
+    }
+    expect(runs(w)).toEqual([]);
+    expect(d.store.roles().lead).toBe("w1:p1");
+  });
+
+  test("a lead pane restored as a bare shell gets the lead command once; held messages reach it once it is up", async () => {
+    const { w, d, lead } = setup();
+    lead.status = "shell";
+    await send(d, "lead", "[REPORT x] while you were down", "x");
+    expect(await ensureLead(d, { dryRun: true })).toMatchObject({ action: "would-start", pane: "w1:p1" });
+    expect(runs(w)).toEqual([]);
+
+    const events = await dutyTick(d);
+    expect(events).toContainEqual(expect.objectContaining({ pane: "w1:p1", action: "lead-started" }));
+    expect(lead.ran).toHaveLength(1);
+    expect(lead.ran[0]).toMatch(/^cd '.+' && omo --append-system-prompt '.+\/prompts\/lead\.md'$/);
+    expect(lead.received).toEqual([]);
+
+    // omo is in front but herdr has not detected it yet: never a second start.
+    lead.foreground = "omo";
+    w.clock += 60_000;
+    expect((await ensureLead(d)).action).toBe("starting");
+    lead.status = "idle";
+    w.clock += 60_000;
+    await dutyTick(d);
+    expect(lead.ran).toHaveLength(1);
+    expect(lead.received).toEqual(["[REPORT x] while you were down"]);
+  });
+
+  test("a lead that dies on launch is relaunched only after the backoff", async () => {
+    const { w, d, lead } = setup();
+    lead.status = "shell";
+    await dutyTick(d);
+    w.clock += LEAD_RESTART_MS - 1;
+    expect((await ensureLead(d)).action).toBe("backoff");
+    await dutyTick(d);
+    expect(lead.ran).toHaveLength(1);
+    w.clock += 1;
+    expect(await dutyTick(d)).toContainEqual(expect.objectContaining({ action: "lead-started" }));
+    expect(lead.ran).toHaveLength(2);
+  });
+
+  test("a gone lead pane is replaced by a new dori workspace that becomes the lead; no lead registered starts nothing", async () => {
+    const { w, d } = setup();
+    w.panes.delete("w1:p1");
+    const events = await dutyTick(d);
+    const lead = d.store.roles().lead!;
+    expect(lead).not.toBe("w1:p1");
+    expect(events).toContainEqual(expect.objectContaining({ pane: lead, action: "lead-started" }));
+    expect(w.calls.filter((c) => c.argv[0] === "workspace" && c.argv[1] === "create")).toHaveLength(1);
+    expect(w.panes.get(lead)!.ran[0]).toMatch(/^omo --append-system-prompt /);
+
+    const fresh = new World();
+    const none = fresh.deps();
+    expect((await ensureLead(none)).action).toBe("unregistered");
+    expect(await dutyTick(none)).toEqual([]);
+    expect(fresh.calls.filter((c) => c.cmd === "herdr")).toEqual([]);
+  });
+
+  test("a stopped duty loop does not start the lead", async () => {
+    const { w, d, lead } = setup();
+    lead.status = "shell";
+    d.store.setStop(w.clock, "maintenance", "duty");
+    await dutyTick(d);
+    expect(runs(w)).toEqual([]);
+  });
+
+  test("dori lead --dry-run reports without running anything; dori lead starts it", async () => {
+    const { w, d, lead } = setup();
+    lead.status = "shell";
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (...a: unknown[]) => { lines.push(a.join(" ")); };
+    try {
+      expect(await main(["lead", "--dry-run", "--cwd", "/srv"], d)).toBe(0);
+      expect(runs(w)).toEqual([]);
+      expect(await main(["lead", "--cwd", "/srv"], d)).toBe(0);
+    } finally {
+      console.log = log;
+    }
+    expect(lines).toEqual([
+      "LEAD would-start w1:p1: bare shell in w1:p1: run the lead there in /srv",
+      "LEAD started w1:p1: bare shell in w1:p1: run the lead there in /srv",
+    ]);
+    expect(lead.ran[0]).toStartWith("cd '/srv' && omo ");
   });
 });
 

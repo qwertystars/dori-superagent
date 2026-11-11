@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { cpus, freemem, loadavg, totalmem } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpus, freemem, homedir, loadavg, totalmem } from "node:os";
 import { join, resolve } from "node:path";
 import { DeliveryUncertain, Herdr, HerdrError, omoScreenIdle, shq, spawnExec, type AgentStatus, type Exec } from "./herdr.ts";
 import { KEY_RE, reservedKey, Store, type DeliveryAttempt, type HostLoad, type Lane, type QueuedMessage, type Role } from "./store.ts";
@@ -18,6 +18,8 @@ export type Deps = {
   readonly exec: Exec;
   readonly now: () => number;
   readonly agentCmd: string;
+  /** The agent the lead pane runs: DORI_LEAD_CMD, else agentCmd. Lanes may run another wrapper than the lead. */
+  readonly leadCmd: string;
   readonly doriCmd: string;
   readonly host: () => HostLoad;
   readonly usage: Usage;
@@ -25,12 +27,14 @@ export type Deps = {
 
 export const defaultDeps = (): Deps => {
   const store = new Store();
+  const agentCmd = process.env["DORI_AGENT_CMD"] ?? "omo";
   return {
     store,
     herdr: new Herdr(),
     exec: spawnExec,
     now: Date.now,
-    agentCmd: process.env["DORI_AGENT_CMD"] ?? "omo",
+    agentCmd,
+    leadCmd: process.env["DORI_LEAD_CMD"] ?? agentCmd,
     doriCmd: process.env["DORI_CMD"] ?? `DORI_HOME=${shq(store.root)} bun ${shq(CLI)}`,
     host: () => ({ load1: loadavg()[0] ?? 0, cores: cpus().length, memFreePct: memFreePct() }),
     usage: new Telemetry(store.root),
@@ -64,6 +68,17 @@ export function memFreePct(
 
 const prompt = (name: string, vars: Record<string, string>): string =>
   readFileSync(join(PROMPTS, name), "utf8").replace(/\{\{(\w+)\}\}/g, (_, k: string) => vars[k] ?? `{{${k}}}`);
+
+/** Writes a role prompt with the dori command filled in to DORI_HOME/prompts and returns its path. */
+export function renderPrompt(d: Deps, name: string): string {
+  const dir = join(d.store.root, "prompts");
+  mkdirSync(dir, { recursive: true });
+  const out = join(dir, name);
+  writeFileSync(out, readFileSync(join(PROMPTS, name), "utf8").replaceAll("{{dori}}", d.doriCmd));
+  return out;
+}
+
+export const leadCommand = (d: Deps): string => `${d.leadCmd} --append-system-prompt ${shq(renderPrompt(d, "lead.md"))}`;
 
 // ---------- pane messaging ----------
 
@@ -349,7 +364,15 @@ export async function dutyTick(d: Deps): Promise<DutyEvent[]> {
   // Kill switch: a stopped duty loop delivers, nudges and escalates nothing. Queued messages wait for the resume.
   const stop = d.store.stop("duty");
   if (stop) return [{ action: "stopped", detail: stop.reason }];
-  const events = await flushQueued(d);
+  const events: DutyEvent[] = [];
+  // Before the flush, so messages held for a lead that a reboot left as a bare shell reach it once it is up.
+  try {
+    const lead = await ensureLead(d);
+    if (lead.action === "started") events.push({ pane: lead.pane, action: "lead-started", detail: lead.detail });
+  } catch (e) {
+    events.push({ action: "lead-check-failed", detail: failureDetail(e) });
+  }
+  events.push(...(await flushQueued(d)));
   for (const lane of d.store.lanes()) {
     if (lane.status !== "working" && lane.status !== "waiting") continue;
     try {
@@ -397,6 +420,43 @@ export async function dutyTick(d: Deps): Promise<DutyEvent[]> {
     lost: count((a) => a === "lost"),
   });
   return events;
+}
+
+// ---------- lead autostart ----------
+
+/** A lead started less than this long ago is not started again, so an omo that dies on launch is not relaunched every tick. */
+export const LEAD_RESTART_MS = 5 * 60_000;
+
+export type LeadCheck = {
+  action: "alive" | "starting" | "backoff" | "unregistered" | "would-start" | "started";
+  pane?: string;
+  detail: string;
+};
+
+/**
+ * Brings the lead back after a reboot: herdr restores panes as bare shells and nothing relaunches omo in them. When the
+ * registered lead pane has no agent and an interactive shell in front, the lead command is run in that same pane; when
+ * the pane is gone, a new `dori` workspace is opened in `cwd` and registered as lead. A pane with an agent, or with any
+ * other process in front (an omo that herdr has not detected yet), is never touched, so there is never a second lead.
+ */
+export async function ensureLead(d: Deps, opts: { dryRun?: boolean; cwd?: string } = {}): Promise<LeadCheck> {
+  const pane = d.store.roles().lead;
+  if (!pane) return { action: "unregistered", detail: "no lead pane registered (dori up, or dori role lead PANE)" };
+  const st = await d.herdr.status(pane);
+  if (st !== "shell" && st !== "gone") return { action: "alive", pane, detail: `agent ${st}` };
+  if (st === "shell" && !(await d.herdr.shellInForeground(pane))) return { action: "starting", pane, detail: "no agent yet, but a program other than a shell is in front" };
+  const last = d.store.leadStart();
+  if (last && d.now() - last.at < LEAD_RESTART_MS) {
+    return { action: "backoff", pane, detail: `lead started in ${last.pane} ${Math.round((d.now() - last.at) / 1000)}s ago` };
+  }
+  const cwd = opts.cwd ?? homedir();
+  const where = st === "shell" ? `bare shell in ${pane}: run the lead there in ${cwd}` : `${pane} is gone: open a dori workspace in ${cwd}`;
+  if (opts.dryRun) return { action: "would-start", pane, detail: where };
+  const target = st === "shell" ? pane : (await d.herdr.createWorkspace("dori", cwd)).paneId;
+  d.store.leadStarted(d.now(), target);
+  await d.herdr.run(target, `${st === "shell" ? `cd ${shq(cwd)} && ` : ""}${leadCommand(d)}`);
+  d.store.setRole("lead", target);
+  return { action: "started", pane: target, detail: where };
 }
 
 /** How often the duty loop rechecks panes with queued messages between full passes. */
